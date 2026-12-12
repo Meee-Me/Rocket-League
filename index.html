@@ -1588,10 +1588,8 @@ let last = performance.now(), acc = 0;
    everyone else sends their controls. Each guest also drives their own car locally, so it
    answers at once, and the host's snapshot gently corrects it. Other cars and the ball are
    extrapolated from the latest snapshot and eased into place, so they move smoothly. */
-const ARENA_URL = (() => {
-  try { const q = new URLSearchParams(location.search); if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) && q.get('server')) return q.get('server'); } catch (e) {}
-  return 'wss://deluxe-drive.deluxelordd.workers.dev';
-})();
+// Online rooms run on Supabase Realtime (see arena-client.js). Both values are public by design.
+const REALTIME = { url: 'https://cyagglrlbmtqsgakpxlp.supabase.co', key: 'sb_publishable_wKPvcM9NLTBX1r3HXbwF3A_E3PQ6dY1' };
 const STATE_CODE = { menu: 0, countdown: 1, play: 2, goal: 3, over: 4 }, STATE_NAME = ['menu', 'countdown', 'play', 'goal', 'over'];
 const r1 = v => Math.round(v * 10) / 10, r2 = v => Math.round(v * 100) / 100, r3 = v => Math.round(v * 1000) / 1000;
 const BOT_NAMES = ['REX', 'PIXEL', 'TURBO', 'NOVA', 'BLITZ', 'ECHO'];
@@ -1754,13 +1752,11 @@ function openOnline(code) {
 }
 function connectRoom(code, create) {
   net.code = code; net.pendingCreate = create; onMsg(create ? 'Creating your room...' : 'Joining ' + code + '...');
-  let ws;
-  try { ws = new WebSocket(ARENA_URL + '/arena/' + code + (create ? '?create=1' : ''), ['deluxe.' + D.token()]); } catch (e) { onMsg('Could not connect.'); return; }
-  net.ws = ws; let opened = false;
-  ws.onopen = () => { opened = true; };
-  ws.onmessage = ev => { try { onNetMessage(JSON.parse(ev.data)); } catch (e) { /* a malformed message is ignored */ } };
-  ws.onerror = () => {};
-  ws.onclose = () => {
+  // net.ws is a small stand-in for the socket the game used before: send() and close() go to the room.
+  let room = null, shut = false, opened = false;
+  const ws = { readyState: 0, send(text) { if (room) room.send(JSON.parse(text)); }, close() { shut = true; ws.readyState = 3; if (room) room.close(); } };
+  net.ws = ws;
+  const lost = () => {
     if (net.ws !== ws) return;
     net.ws = null; const was = net.active;
     net.active = false; net.host = false; net.lobby = null;
@@ -1768,6 +1764,19 @@ function connectRoom(code, create) {
     if (net.started) { net.started = false; restoreOffline(); state = 'menu'; $('menu').hidden = false; syncTouchUi(); }
     showOnline('join'); onMsg(opened ? (was ? 'You were disconnected from the room.' : '') : 'Could not reach the Deluxe game server. Check your connection and try again.');
   };
+  (async () => {
+    const [{ joinArena }, { createClient }] = await Promise.all([import('./arena-client.js'), import('https://esm.sh/@supabase/supabase-js@2.45.4')]);
+    if (shut) return;
+    const sb = createClient(REALTIME.url, REALTIME.key, { realtime: { params: { eventsPerSecond: 200 } } });
+    const user = D.user();
+    room = joinArena({
+      makeChannel: (topic, key) => sb.channel(topic, { config: { broadcast: { self: false }, presence: { key } } }),
+      me: { id: user.id + '.' + Math.random().toString(36).slice(2, 8), name: String(user.name || 'Player').slice(0, 24) },
+      code, create,
+      onMessage: (m) => { if (net.ws !== ws) return; if (m.t === 'hello') { opened = true; ws.readyState = 1; } try { onNetMessage(m); } catch (e) { /* a bad message is ignored */ } },
+      onLost: lost,
+    });
+  })().catch(() => lost());
 }
 function joinRoom(code, create) {
   code = String(code || '').toUpperCase().replace(/[^A-HJ-NP-Z]/g, '');
